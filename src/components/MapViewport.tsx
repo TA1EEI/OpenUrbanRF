@@ -55,7 +55,7 @@ function rgbaToDataUrl(rgba: Uint8ClampedArray, width: number, height: number): 
 
 function buildOverlayGeoJson(config: SimulationConfig) {
   const azRad = (config.boresightAzimuthDeg * Math.PI) / 180;
-  const arrowLenM = Math.min(config.radiusM * 0.28, 350);
+  const arrowLenM = Math.min(config.radiusM * 0.22, 1800);
   const dLat = (arrowLenM * Math.cos(azRad)) / 111_320;
   const dLng =
     (arrowLenM * Math.sin(azRad)) / (111_320 * Math.cos((config.txLat * Math.PI) / 180));
@@ -143,58 +143,63 @@ export function MapViewport({
 
     // Find first label layer so 3D buildings and RF heatmap stay beneath map text labels
     const firstSymbolId = style.layers.find((l) => l.type === 'symbol')?.id;
+ const existing3dLayerId = style.layers.find((l) => l.type === 'fill-extrusion')?.id;
 
-    // 2. RF Coverage ImageSource + Raster layer
-    const cov = latestDataUrlRef.current;
-    if (cov && cov.url) {
-      if (!map.getSource('rf-coverage')) {
-        map.addSource('rf-coverage', {
-          type: 'image',
-          url: cov.url,
-          coordinates: cov.coords,
-        });
-      }
-      if (!map.getLayer('rf-coverage-layer')) {
-        map.addLayer(
-          {
-            id: 'rf-coverage-layer',
-            type: 'raster',
-            source: 'rf-coverage',
-            paint: {
-              'raster-opacity': latestOpacityRef.current,
-              'raster-fade-duration': 0,
-            },
-          },
-          firstSymbolId,
-        );
-      }
-    }
+ // 2. Ensure 3D Extruded Buildings layer exists BEFORE placing RF heatmap beneath it
+ if (
+   !existing3dLayerId &&
+   map.getSource('openmaptiles') &&
+   !map.getLayer('openurbanrf-3d-buildings')
+ ) {
+   map.addLayer(
+     {
+       id: 'openurbanrf-3d-buildings',
+       type: 'fill-extrusion',
+       source: 'openmaptiles',
+       'source-layer': 'building',
+       minzoom: 13.5,
+       filter: ['!=', ['get', 'hide_3d'], true],
+       paint: {
+         'fill-extrusion-color': '#475569',
+         'fill-extrusion-height': ['coalesce', ['get', 'render_height'], 5],
+         'fill-extrusion-base': ['coalesce', ['get', 'render_min_height'], 0],
+         'fill-extrusion-opacity': 0.72,
+       },
+     },
+     firstSymbolId,
+   );
+ }
 
-    // 3. 3D Extruded Buildings (OpenMapTiles schema: render_height, render_min_height, hide_3d)
-    const hasExisting3d = style.layers.some((l) => l.type === 'fill-extrusion');
-    if (
-      !hasExisting3d &&
-      map.getSource('openmaptiles') &&
-      !map.getLayer('openurbanrf-3d-buildings')
-    ) {
-      map.addLayer(
-        {
-          id: 'openurbanrf-3d-buildings',
-          type: 'fill-extrusion',
-          source: 'openmaptiles',
-          'source-layer': 'building',
-          minzoom: 13.5,
-          filter: ['!=', ['get', 'hide_3d'], true],
-          paint: {
-            'fill-extrusion-color': '#475569',
-            'fill-extrusion-height': ['coalesce', ['get', 'render_height'], 5],
-            'fill-extrusion-base': ['coalesce', ['get', 'render_min_height'], 0],
-            'fill-extrusion-opacity': 0.72,
-          },
-        },
-        firstSymbolId,
-      );
-    }
+ // 3. RF Coverage ImageSource + Raster layer placed strictly beneath 3D buildings and labels
+ const heatmapBeforeId =
+   existing3dLayerId ??
+   (map.getLayer('openurbanrf-3d-buildings') ? 'openurbanrf-3d-buildings' : firstSymbolId);
+
+ const cov = latestDataUrlRef.current;
+ if (cov && cov.url) {
+   if (!map.getSource('rf-coverage')) {
+     map.addSource('rf-coverage', {
+       type: 'image',
+       url: cov.url,
+       coordinates: cov.coords,
+     });
+   }
+   if (!map.getLayer('rf-coverage-layer')) {
+     map.addLayer(
+       {
+         id: 'rf-coverage-layer',
+         type: 'raster',
+         source: 'rf-coverage',
+         paint: {
+           'raster-opacity': latestOpacityRef.current,
+           'raster-fade-duration': 0,
+         },
+       },
+       heatmapBeforeId,
+     );
+   }
+ }
+
 
     // 4. Tx-Rx link path & antenna boresight vector overlay
     if (!map.getSource('rf-vectors')) {
