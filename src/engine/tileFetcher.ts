@@ -94,29 +94,33 @@ async function fetchSingleBuildingTile(
   z: number,
   x: number,
   y: number,
-): Promise<DecodedBuilding[]> {
+): Promise<{ buildings: DecodedBuilding[]; ok: boolean }> {
   const key = `${z}/${x}/${y}`;
   const hit = mvtCache.get(key);
-  if (hit) return hit;
+  if (hit) return { buildings: hit, ok: true };
 
   const url = template.replace('{z}', String(z)).replace('{x}', String(x)).replace('{y}', String(y));
   try {
     const res = await fetch(url, { mode: 'cors' });
-    if (!res.ok || res.status === 204) {
+    // Cache empty tiles only for genuine empty/ocean responses (204/404), never transient 429/5xx
+    if (res.status === 204 || res.status === 404) {
       mvtCache.set(key, []);
-      return [];
+      return { buildings: [], ok: true };
+    }
+    if (!res.ok) {
+      return { buildings: [], ok: false };
     }
     const buf = await res.arrayBuffer();
     if (buf.byteLength === 0) {
       mvtCache.set(key, []);
-      return [];
+      return { buildings: [], ok: true };
     }
 
     const tile = new VectorTile(new PbfReader(new Uint8Array(buf)));
     const layer = tile.layers.building;
     if (!layer) {
       mvtCache.set(key, []);
-      return [];
+      return { buildings: [], ok: true };
     }
 
     const n = Math.pow(2, z);
@@ -150,9 +154,9 @@ async function fetchSingleBuildingTile(
     }
 
     mvtCache.set(key, buildings);
-    return buildings;
+    return { buildings, ok: true };
   } catch {
-    return [];
+    return { buildings: [], ok: false };
   }
 }
 
@@ -226,7 +230,7 @@ export async function fetchBuildingsForMercatorBBox(
   const yMin = Math.max(0, Math.floor(myMin * n));
   const yMax = Math.min(n - 1, Math.floor(myMax * n));
 
-  const tasks: Array<() => Promise<DecodedBuilding[]>> = [];
+  const tasks: Array<() => Promise<{ buildings: DecodedBuilding[]; ok: boolean }>> = [];
   for (let ty = yMin; ty <= yMax; ty++) {
     for (let tx = xMin; tx <= xMax; tx++) {
       const cx = tx;
@@ -237,11 +241,13 @@ export async function fetchBuildingsForMercatorBBox(
 
   const tileResults = await runWithConcurrency(tasks, MAX_CONCURRENT_REQUESTS);
   const buildings: DecodedBuilding[] = [];
-  for (const list of tileResults) {
-    for (let i = 0; i < list.length; i++) {
-      buildings.push(list[i]);
+  let okCount = 0;
+  for (const res of tileResults) {
+    if (res.ok) okCount++;
+    for (let i = 0; i < res.buildings.length; i++) {
+      buildings.push(res.buildings[i]);
     }
   }
 
-  return { buildings, tileCount: tasks.length, loaded: true };
+  return { buildings, tileCount: tasks.length, loaded: okCount > 0 || tasks.length === 0 };
 }
