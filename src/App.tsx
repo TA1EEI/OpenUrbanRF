@@ -28,7 +28,7 @@ const INITIAL_CONFIG: SimulationConfig = {
   rxLng: INITIAL_CITY.rxLng,
   rxLat: INITIAL_CITY.rxLat,
   boresightAzimuthDeg: INITIAL_CITY.boresightAzimuthDeg,
-  radiusM: 1500,
+  radiusM: 8000,
   antennaType: 'dipole',
   diffractionModel: 'deygout',
   balcony: {
