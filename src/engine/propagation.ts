@@ -161,16 +161,25 @@ export function deygoutMajor3Diffraction(
   let totalLoss = knifeEdgeJ(nuM);
   if (nuM <= 0.0) return totalLoss;
 
-  // Trim contiguous flat rooftop plateau around dominant peak im
+  // Trim contiguous rooftop plateau around dominant peak im (tolerates sloped urban streets)
   const hPeak = heightsM[im];
   let leftLim = im;
-  while (leftLim > 1 && Math.abs(heightsM[leftLim - 1] - hPeak) < 0.5) {
+  while (
+    leftLim > 1 &&
+    Math.abs(heightsM[leftLim - 1] - heightsM[leftLim]) < 1.5 &&
+    heightsM[leftLim - 1] > hPeak - 3.0
+  ) {
     leftLim--;
   }
   let rightLim = im;
-  while (rightLim < count - 2 && Math.abs(heightsM[rightLim + 1] - hPeak) < 0.5) {
+  while (
+    rightLim < count - 2 &&
+    Math.abs(heightsM[rightLim + 1] - heightsM[rightLim]) < 1.5 &&
+    heightsM[rightLim + 1] > hPeak - 3.0
+  ) {
     rightLim++;
   }
+
 
   // Secondary obstacle on Tx -> dominant edge sub-path
   if (leftLim >= 2) {
