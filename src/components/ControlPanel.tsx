@@ -389,24 +389,20 @@ export function ControlPanel({
             <option value="bullington_luc">ITU-R P.526-16 Bullington (L_uc Uncorrected)</option>
           </select>
 
+         
           <SliderRow
-            label="Coverage Radius"
-            value={config.radiusM}
-            min={500}
-            max={4000}
-            step={250}
-            unit="m"
-            onChange={(v) => update({ radiusM: v })}
-          />
-          <SliderRow
-            label="Rx Sensitivity Threshold"
-            value={config.rxSensitivityDbm}
-            min={-135}
-            max={-85}
-            step={1}
-            unit="dBm"
-            onChange={(v) => update({ rxSensitivityDbm: v })}
-          />
+          label="Coverage Radius"
+          value={config.radiusM / 1000}
+          min={1}
+          max={30}
+          step={0.5}
+          unit="km"
+          onChange={(v) => update({ radiusM: Math.round(v * 1000) })}
+        />
+        <p className="text-[10px] text-slate-500 leading-snug">
+          3D OSM buildings modeled within 2.5 km of Tx; terrain DEM covers full radius.
+        </p>
+
           <SliderRow
             label="Rx Height (AGL)"
             value={config.rxHeightAglM}
