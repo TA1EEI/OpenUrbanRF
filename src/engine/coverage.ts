@@ -27,23 +27,43 @@ import {
   fetchDemTilesForMercatorBBox,
 } from './tileFetcher';
 
+/** Cap high-res z14 OpenFreeMap building fetches to 2.5 km around Tx (max 4x4 = 16 tiles) */
+const MAX_BUILDING_RADIUS_M = 2500.0;
+
 export interface DsmGrid {
   size: number;
   mxMin: number;
   mxMax: number;
   myMin: number;
   myMax: number;
+  bldgSize: number;
+  bldgMxMin: number;
+  bldgMxMax: number;
+  bldgMyMin: number;
+  bldgMyMax: number;
   centerLng: number;
   centerLat: number;
   radiusM: number;
   terrain: Float32Array;
   buildingHeight: Float32Array;
-  total: Float32Array;
   buildingCount: number;
   demTileCount: number;
   mvtTileCount: number;
   buildingsLoaded: boolean;
   terrainLoaded: boolean;
+}
+
+/**
+ * Selects the highest AWS Terrarium zoom level that stays within a 4x4 (16-tile) budget.
+ */
+function chooseDemZoom(radiusM: number, latDeg: number): number {
+  const mPerUnit = metersPerMercatorUnit(latDeg);
+  const spanMerc = (2.0 * radiusM) / mPerUnit;
+  for (let z = 13; z >= 8; z--) {
+    const tilesAcross = Math.ceil(spanMerc * Math.pow(2, z)) + 1;
+    if (tilesAcross <= 4) return z;
+  }
+  return 8;
 }
 
 /**
@@ -87,7 +107,7 @@ function sampleDemMosaic(dem: DemTileSet, mx: number, my: number): number {
   return wSum > 0 ? sum / wSum : 0.0;
 }
 
-export async function buildDsmGrid(config: SimulationConfig, gridSize = 360): Promise<DsmGrid> {
+export async function buildDsmGrid(config: SimulationConfig, gridSize = 400): Promise<DsmGrid> {
   const center = lngLatToMercator(config.txLng, config.txLat);
   const mPerUnit = metersPerMercatorUnit(config.txLat);
   const halfSpanMerc = config.radiusM / mPerUnit;
@@ -97,18 +117,25 @@ export async function buildDsmGrid(config: SimulationConfig, gridSize = 360): Pr
   const myMin = center.my - halfSpanMerc;
   const myMax = center.my + halfSpanMerc;
 
-  const demZoom = config.radiusM <= 2200 ? 13 : 12;
+  const bldgRadiusM = Math.min(config.radiusM, MAX_BUILDING_RADIUS_M);
+  const halfBldgMerc = bldgRadiusM / mPerUnit;
+  const bldgMxMin = center.mx - halfBldgMerc;
+  const bldgMxMax = center.mx + halfBldgMerc;
+  const bldgMyMin = center.my - halfBldgMerc;
+  const bldgMyMax = center.my + halfBldgMerc;
+  const bldgSize = 480;
+
+  const demZoom = chooseDemZoom(config.radiusM, config.txLat);
 
   const [dem, bldgRes] = await Promise.all([
     fetchDemTilesForMercatorBBox(mxMin, mxMax, myMin, myMax, demZoom),
     config.includeBuildings
-      ? fetchBuildingsForMercatorBBox(mxMin, mxMax, myMin, myMax)
+      ? fetchBuildingsForMercatorBBox(bldgMxMin, bldgMxMax, bldgMyMin, bldgMyMax)
       : Promise.resolve({ buildings: [], tileCount: 0, loaded: true }),
   ]);
 
   const terrain = new Float32Array(gridSize * gridSize);
-  const buildingHeight = new Float32Array(gridSize * gridSize);
-  const total = new Float32Array(gridSize * gridSize);
+  const buildingHeight = new Float32Array(bldgSize * bldgSize);
 
   const spanX = mxMax - mxMin;
   const spanY = myMax - myMin;
@@ -122,10 +149,10 @@ export async function buildDsmGrid(config: SimulationConfig, gridSize = 360): Pr
     }
   }
 
-  // Rasterize MVT buildings directly in linear Web Mercator pixel space
+  // Rasterize z14 MVT buildings onto the dedicated high-res near-Tx urban grid
   if (config.includeBuildings && bldgRes.buildings.length > 0) {
-    const invSpanX = gridSize / spanX;
-    const invSpanY = gridSize / spanY;
+    const invSpanX = bldgSize / (bldgMxMax - bldgMxMin);
+    const invSpanY = bldgSize / (bldgMyMax - bldgMyMin);
 
     for (let i = 0; i < bldgRes.buildings.length; i++) {
       const b = bldgRes.buildings[i];
@@ -134,16 +161,12 @@ export async function buildDsmGrid(config: SimulationConfig, gridSize = 360): Pr
         const ring = b.rings[r];
         const pr: Array<[number, number]> = new Array(ring.length);
         for (let k = 0; k < ring.length; k++) {
-          pr[k] = [(ring[k][0] - mxMin) * invSpanX, (ring[k][1] - myMin) * invSpanY];
+          pr[k] = [(ring[k][0] - bldgMxMin) * invSpanX, (ring[k][1] - bldgMyMin) * invSpanY];
         }
         pixRings[r] = pr;
       }
-      rasterizePolygonMax(buildingHeight, gridSize, gridSize, pixRings, b.heightM);
+      rasterizePolygonMax(buildingHeight, bldgSize, bldgSize, pixRings, b.heightM);
     }
-  }
-
-  for (let i = 0; i < terrain.length; i++) {
-    total[i] = terrain[i] + buildingHeight[i];
   }
 
   return {
@@ -152,12 +175,16 @@ export async function buildDsmGrid(config: SimulationConfig, gridSize = 360): Pr
     mxMax,
     myMin,
     myMax,
+    bldgSize,
+    bldgMxMin,
+    bldgMxMax,
+    bldgMyMin,
+    bldgMyMax,
     centerLng: config.txLng,
     centerLat: config.txLat,
     radiusM: config.radiusM,
     terrain,
     buildingHeight,
-    total,
     buildingCount: bldgRes.buildings.length,
     demTileCount: dem.tiles.length,
     mvtTileCount: bldgRes.tileCount,
@@ -166,10 +193,33 @@ export async function buildDsmGrid(config: SimulationConfig, gridSize = 360): Pr
   };
 }
 
-function sampleGridNearest(grid: Float32Array, size: number, gx: number, gy: number): number {
-  const x = Math.max(0, Math.min(size - 1, Math.round(gx)));
-  const y = Math.max(0, Math.min(size - 1, Math.round(gy)));
-  return grid[y * size + x];
+function sampleTerrainAtMerc(dsm: DsmGrid, mx: number, my: number): number {
+  const gx = ((mx - dsm.mxMin) / (dsm.mxMax - dsm.mxMin)) * dsm.size - 0.5;
+  const gy = ((my - dsm.myMin) / (dsm.myMax - dsm.myMin)) * dsm.size - 0.5;
+  const maxIdx = dsm.size - 1;
+  const x0 = Math.max(0, Math.min(maxIdx, Math.floor(gx)));
+  const y0 = Math.max(0, Math.min(maxIdx, Math.floor(gy)));
+  const x1 = Math.min(maxIdx, x0 + 1);
+  const y1 = Math.min(maxIdx, y0 + 1);
+  const dx = Math.max(0, Math.min(1, gx - x0));
+  const dy = Math.max(0, Math.min(1, gy - y0));
+
+  const v00 = dsm.terrain[y0 * dsm.size + x0];
+  const v10 = dsm.terrain[y0 * dsm.size + x1];
+  const v01 = dsm.terrain[y1 * dsm.size + x0];
+  const v11 = dsm.terrain[y1 * dsm.size + x1];
+  return (v00 * (1 - dx) + v10 * dx) * (1 - dy) + (v01 * (1 - dx) + v11 * dx) * dy;
+}
+
+function sampleBuildingAtMerc(dsm: DsmGrid, mx: number, my: number): number {
+  if (mx < dsm.bldgMxMin || mx > dsm.bldgMxMax || my < dsm.bldgMyMin || my > dsm.bldgMyMax) {
+    return 0.0;
+  }
+  const gx = ((mx - dsm.bldgMxMin) / (dsm.bldgMxMax - dsm.bldgMxMin)) * dsm.bldgSize;
+  const gy = ((my - dsm.bldgMyMin) / (dsm.bldgMyMax - dsm.bldgMyMin)) * dsm.bldgSize;
+  const x = Math.max(0, Math.min(dsm.bldgSize - 1, Math.floor(gx)));
+  const y = Math.max(0, Math.min(dsm.bldgSize - 1, Math.floor(gy)));
+  return dsm.buildingHeight[y * dsm.bldgSize + x];
 }
 
 /**
@@ -237,38 +287,48 @@ export function extractPathProfile(
   const txMerc = lngLatToMercator(config.txLng, config.txLat);
   const rxMerc = lngLatToMercator(config.rxLng, config.rxLat);
 
-  const nSamples = 120;
+  const nSamples = 140;
   const dists = new Float64Array(nSamples);
   const totals = new Float64Array(nSamples);
   const terrains = new Float64Array(nSamples);
   const buildings = new Float64Array(nSamples);
+  const profileHeightsForDiff = new Float64Array(nSamples);
 
-  const spanX = dsm.mxMax - dsm.mxMin;
-  const spanY = dsm.myMax - dsm.myMin;
+  const hostBldgRef = sampleBuildingAtMerc(dsm, txMerc.mx, txMerc.my);
+  let inHostBuilding = true;
 
   for (let i = 0; i < nSamples; i++) {
     const f = i / (nSamples - 1);
-    dists[i] = f * clampedDist;
+    const d = f * clampedDist;
+    dists[i] = d;
     const mx = txMerc.mx + f * (rxMerc.mx - txMerc.mx);
     const my = txMerc.my + f * (rxMerc.my - txMerc.my);
-    const gx = ((mx - dsm.mxMin) / spanX) * dsm.size;
-    const gy = ((my - dsm.myMin) / spanY) * dsm.size;
-    terrains[i] = sampleGridNearest(dsm.terrain, dsm.size, gx, gy);
-    buildings[i] = sampleGridNearest(dsm.buildingHeight, dsm.size, gx, gy);
-    totals[i] = terrains[i] + buildings[i];
+    const gElev = sampleTerrainAtMerc(dsm, mx, my);
+    const rawBldg = sampleBuildingAtMerc(dsm, mx, my);
+    terrains[i] = gElev;
+    buildings[i] = rawBldg;
+    totals[i] = gElev + rawBldg;
+
+    // Exclude the contiguous footprint of the TX host building (up to 45 m)
+    let effBldg = rawBldg;
+    if (d < 12.0) {
+      effBldg = 0.0;
+    } else if (inHostBuilding && d < 45.0) {
+      if (rawBldg > 0.0 && hostBldgRef > 0.0 && Math.abs(rawBldg - hostBldgRef) <= 3.0) {
+        effBldg = 0.0;
+      } else {
+        inHostBuilding = false;
+      }
+    } else {
+      inHostBuilding = false;
+    }
+    profileHeightsForDiff[i] = gElev + effBldg;
   }
 
   const txGroundM = terrains[0];
   const rxGroundM = terrains[nSamples - 1];
   const txAslM = txGroundM + config.txHeightAglM;
   const rxAslM = rxGroundM + config.rxHeightAglM;
-
-  // Exclude the Tx host building footprint within the first 15 m so a balcony antenna
-  // is not blocked by its own host building roof pixel
-  const profileHeightsForDiff = new Float64Array(totals);
-  for (let i = 0; i < nSamples; i++) {
-    if (dists[i] < 15.0) profileHeightsForDiff[i] = terrains[i];
-  }
 
   const elevRad = Math.atan2(rxAslM - txAslM, clampedDist);
   const thetaDeg = 90.0 - (elevRad * 180.0) / Math.PI;
@@ -338,19 +398,28 @@ export function computeCoverageHeatmap(
 ): CoverageResult {
   const t0 = performance.now();
   const nAz = 360;
-  const nSteps = 128;
+  const nSteps = 140;
+  const radialPow = 1.5;
+  const invRadialPow = 1.0 / radialPow;
   const polarPrx = new Float32Array(nAz * nSteps);
 
-  const halfGrid = dsm.size / 2.0;
-  const txGroundM = sampleGridNearest(dsm.terrain, dsm.size, halfGrid, halfGrid);
+  const txMercX = 0.5 * (dsm.mxMin + dsm.mxMax);
+  const txMercY = 0.5 * (dsm.myMin + dsm.myMax);
+  const halfMercSpan = 0.5 * (dsm.mxMax - dsm.mxMin);
+
+  const txGroundM = sampleTerrainAtMerc(dsm, txMercX, txMercY);
+  const hostBldgRef = sampleBuildingAtMerc(dsm, txMercX, txMercY);
   const txAslM = txGroundM + config.txHeightAglM;
   const pTxDbm = wattsToDbm(config.txPowerW);
   const eirpBaseDbm = pTxDbm - config.coaxLossDb - mom.mismatchLossDb + config.rxGainDbi;
 
-  const stepM = config.radiusM / (nSteps - 1);
+  // Non-uniform radial distances: dense steps near TX buildings, wide steps across distant hills
   const dists = new Float64Array(nSteps);
+  const fracs = new Float64Array(nSteps);
   for (let s = 0; s < nSteps; s++) {
-    dists[s] = s * stepM;
+    const f = Math.pow(s / (nSteps - 1), radialPow);
+    fracs[s] = f;
+    dists[s] = f * config.radiusM;
   }
 
   const rayHeights = new Float64Array(nSteps);
@@ -358,18 +427,32 @@ export function computeCoverageHeatmap(
 
   for (let az = 0; az < nAz; az++) {
     const azRad = (az * Math.PI) / 180.0;
-    // Compass bearing: 0 deg = North (-my), 90 deg = East (+mx)
     const dirX = Math.sin(azRad);
     const dirY = -Math.cos(azRad);
     const phiLocalDeg = (((config.boresightAzimuthDeg - az) % 360) + 360) % 360;
     const wallLoss = directionalWallLossDb(config, az);
+    let inHostBuilding = true;
 
     for (let s = 0; s < nSteps; s++) {
-      const f = s / (nSteps - 1);
-      const gx = halfGrid + dirX * f * halfGrid;
-      const gy = halfGrid + dirY * f * halfGrid;
-      const gElev = sampleGridNearest(dsm.terrain, dsm.size, gx, gy);
-      const bHeight = dists[s] < 15.0 ? 0.0 : sampleGridNearest(dsm.buildingHeight, dsm.size, gx, gy);
+      const f = fracs[s];
+      const d = dists[s];
+      const mx = txMercX + dirX * f * halfMercSpan;
+      const my = txMercY + dirY * f * halfMercSpan;
+      const gElev = sampleTerrainAtMerc(dsm, mx, my);
+      let bHeight = sampleBuildingAtMerc(dsm, mx, my);
+
+      if (d < 12.0) {
+        bHeight = 0.0;
+      } else if (inHostBuilding && d < 45.0) {
+        if (bHeight > 0.0 && hostBldgRef > 0.0 && Math.abs(bHeight - hostBldgRef) <= 3.0) {
+          bHeight = 0.0;
+        } else {
+          inHostBuilding = false;
+        }
+      } else {
+        inHostBuilding = false;
+      }
+
       rayGround[s] = gElev;
       rayHeights[s] = gElev + bHeight;
     }
@@ -398,15 +481,15 @@ export function computeCoverageHeatmap(
     }
   }
 
-  // Render polar grid to a square RGBA heatmap aligned exactly to Web Mercator bbox
-  const imgSize = 280;
+  // Render polar grid to a crisp 360x360 RGBA heatmap aligned to Web Mercator bbox
+  const imgSize = 360;
   const rgba = new Uint8ClampedArray(imgSize * imgSize * 4);
   const halfImg = imgSize / 2.0;
 
   for (let py = 0; py < imgSize; py++) {
-    const dy = (py + 0.5 - halfImg) / halfImg; // +dy = South
+    const dy = (py + 0.5 - halfImg) / halfImg;
     for (let px = 0; px < imgSize; px++) {
-      const dx = (px + 0.5 - halfImg) / halfImg; // +dx = East
+      const dx = (px + 0.5 - halfImg) / halfImg;
       const rNorm = Math.hypot(dx, dy);
       if (rNorm > 1.0) continue;
 
@@ -415,7 +498,7 @@ export function computeCoverageHeatmap(
       const az1 = (az0 + 1) % nAz;
       const wa = azDeg - Math.floor(azDeg);
 
-      const rf = rNorm * (nSteps - 1);
+      const rf = Math.pow(rNorm, invRadialPow) * (nSteps - 1);
       const r0 = Math.min(nSteps - 2, Math.floor(rf));
       const r1 = r0 + 1;
       const wr = rf - r0;
@@ -437,7 +520,6 @@ export function computeCoverageHeatmap(
     }
   }
 
-  // MapLibre ImageSource corner order: top-left, top-right, bottom-right, bottom-left
   const tl = mercatorToLngLat(dsm.mxMin, dsm.myMin);
   const tr = mercatorToLngLat(dsm.mxMax, dsm.myMin);
   const br = mercatorToLngLat(dsm.mxMax, dsm.myMax);
